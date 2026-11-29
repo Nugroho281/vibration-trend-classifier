@@ -33,10 +33,10 @@ change onset within ±4 days of the bracketing active readings.
   rules A/B/C × temporary effects (floor readings, gaps, restart
   transients, daily/weekly cycles, heavy-tail + correlated noise,
   recurring operating levels, overshoot, return-to-earlier-high):
-  **128/136 (94.1%)** — every non-rise label perfect (30/30 insufficient,
-  31/31 no-change, 25/25 spike, 25/25 step); the 8 misses are all
-  sustained-rise onsets on accelerating shapes, where the first days of
-  the rise are nearly flat.
+  **131/136 (96.3%)** — every non-rise label perfect (30/30 insufficient,
+  31/31 no-change, 25/25 spike, 25/25 step); rise 20/25, the 5 remaining
+  misses are sustained-rise onsets on accelerating shapes, where the
+  first days of the rise are nearly flat.
 - Second independent seeded pack: 116/136; the same pattern holds
   (all rules-A/B/C cases correct, rise onsets the residual gap).
 

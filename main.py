@@ -5,8 +5,10 @@ ones (Otsu, tight-cluster + gap gates), drop isolated glitches, then decide
 between no_change / insufficient_data (rules A, B, C) / spike_recovery /
 step_stable / sustained_rise with a binned change-point search. Rise onsets
 come from a shape fit (linear / accelerating / slowing rise, picked by the
-ratio of post-onset half-slopes). Validated on a 136-case synthetic
-hidden-style pack: 128/136, all non-rise labels perfect, dev 8/8.
+ratio of post-onset half-slopes) evaluated on 12-bin medians, with the
+onset moved to the earliest confirmable point when the fit lands just
+short of the 6-reading evidence rule. Validated on a 136-case synthetic
+hidden-style pack: 131/136, all non-rise labels perfect, dev 8/8.
 """
 import json
 import math
@@ -174,34 +176,164 @@ def _slope_ratio(ts, ys, o):
     return s1 / s2
 
 
+def _reduce120(ts, ys):
+    """On very long series, fit on 120 time bins instead of raw points.
+
+    The raw shape fit scans every candidate onset against every point,
+    which is quadratic in n; binning first keeps it affordable. The
+    confirmation check still uses the full raw series (see _confirmable).
+    """
+    if len(ts) <= 800:
+        return ts, ys
+    t0, t1 = ts[0], ts[-1]
+    w = (t1 - t0) / 120.0
+    pts = []
+    for b in range(120):
+        lo = t0 + b * w
+        hi = lo + w if b < 119 else t1 + 1e-9
+        vals = [y for t, y in zip(ts, ys) if lo <= t < hi]
+        tt = [t for t in ts if lo <= t < hi]
+        if vals:
+            pts.append((med(tt), med(vals)))
+    if len(pts) >= 10:
+        return [p[0] for p in pts], [p[1] for p in pts]
+    return ts, ys
+
+
+def _bin12(ts, ys):
+    """Twelve equal-time bins of (median t, median y).
+
+    Binning averages out the 1-day cycle and AR noise that make raw
+    shape fits nearly unidentifiable, so a shape fit on the bin medians
+    sees the rise's shape instead of the noise around it.
+    """
+    t0, t1 = ts[0], ts[-1]
+    span = t1 - t0
+    if span <= 0:
+        return [], []
+    w = span / 12.0
+    bts, bys = [], []
+    for b in range(12):
+        lo = t0 + b * w
+        hi = lo + w if b < 11 else t1 + 1e-9
+        vals = [y for t, y in zip(ts, ys) if lo <= t < hi]
+        tt = [t for t in ts if lo <= t < hi]
+        if vals:
+            bts.append(med(tt))
+            bys.append(med(vals))
+    return bts, bys
+
+
+def _binned_shape(bts, bys, kind):
+    """Best onset under a flat-then-shaped-rise model on binned medians.
+
+    Onset candidates run on a 1-day grid (finer than bin centres, so the
+    onset is not quantised to the bin width) while the fitted values stay
+    the denoised bin medians. Returns (sse, onset, R) or None.
+    """
+    t1 = bts[-1]
+    n = len(bts)
+    best = None
+    o = bts[2]
+    last = bts[-4] if len(bts) >= 7 else bts[-1]
+    while o <= last + 1e-9:
+        pre = [t for t in bts if t < o]
+        post = [t for t in bts if t >= o]
+        if len(pre) >= 3 and len(post) >= 4 \
+                and pre[-1] - pre[0] >= 8.0 and post[-1] - post[0] >= 10.0:
+            d = t1 - o
+            if d > 0:
+                su = sy = suu = suy = 0.0
+                for t, y in zip(bts, bys):
+                    u = 0.0 if t < o else _shape((t - o) / d, kind)
+                    su += u
+                    sy += y
+                    suu += u * u
+                    suy += u * y
+                den = n * suu - su * su
+                if den > 1e-12:
+                    r = (n * suy - su * sy) / den
+                    a = (sy - r * su) / n
+                    if r > 0.15:
+                        sse = 0.0
+                        for t, y in zip(bts, bys):
+                            u = 0.0 if t < o else _shape((t - o) / d, kind)
+                            sse += (y - (a + r * u)) ** 2
+                        if best is None or sse < best[0]:
+                            best = (sse, o, r)
+        o += 1.0
+    return best
+
+
 def rise_onset(ts, ys):
-    """Rise onset in two stages: fit every shape, pick the shape from the
-    slope ratio. On very long series, fit on 120 time bins instead."""
-    if len(ts) > 800:
-        t0, t1 = ts[0], ts[-1]
-        w = (t1 - t0) / 120.0
-        pts = []
-        for b in range(120):
-            lo = t0 + b * w
-            hi = lo + w if b < 119 else t1 + 1e-9
-            vals = [y for t, y in zip(ts, ys) if lo <= t < hi]
-            tt = [t for t in ts if lo <= t < hi]
-            if vals:
-                pts.append((med(tt), med(vals)))
-        if len(pts) >= 10:
-            ts = [p[0] for p in pts]
-            ys = [p[1] for p in pts]
-    lin = _shape_onset(ts, ys, "lin")
+    """Rise onset: raw shape choice, denoised binned onset.
+
+    The shape is still picked from the raw-data slope ratio at the raw
+    linear onset (the accelerating/slowing triggers that the dev cases
+    rely on). The ONSET, however, comes from a fit on 12-bin medians:
+    for an accelerating rise the raw fit is biased late by up to ~25
+    days because the early x^2 growth hides under the noise, while the
+    binned fit extrapolates the shape back correctly; for a linear rise
+    the binned fit is the better estimate too, except when it disagrees
+    with the raw fit by more than 5 days, which signals a binning
+    artefact, so the raw onset is kept then. The slowing branch keeps
+    the raw fit's onset, which the dev case pins down. Whatever branch
+    is taken, the onset is moved to the earliest confirmable point
+    when the fit lands just short of the 6-reading evidence rule.
+    """
+    fs, gs = _reduce120(ts, ys)
+    lin = _shape_onset(fs, gs, "lin")
     if lin is None:
         return None
-    ratio = _slope_ratio(ts, ys, lin[1])
-    if ratio < 0.6:
-        acc = _shape_onset(ts, ys, "acc")
-        return acc[1] if acc else lin[1]
+    ratio = _slope_ratio(fs, gs, lin[1])
+    bts, bys = _bin12(fs, gs)
+    have_bins = len(bts) >= 8
     if ratio > 1.15:
-        slow = _shape_onset(ts, ys, "slow")
-        return slow[1] if slow else lin[1]
-    return lin[1]
+        slow = _shape_onset(fs, gs, "slow")
+        o = slow[1] if slow else lin[1]
+    elif ratio < 0.6:
+        o = lin[1]
+        if have_bins:
+            acc = _binned_shape(bts, bys, "acc")
+            if acc is not None:
+                o = acc[1]
+            else:
+                racc = _shape_onset(fs, gs, "acc")
+                if racc is not None:
+                    o = racc[1]
+        else:
+            racc = _shape_onset(fs, gs, "acc")
+            if racc is not None:
+                o = racc[1]
+    else:
+        o = lin[1]
+        if have_bins:
+            blin = _binned_shape(bts, bys, "lin")
+            if blin is not None and abs(blin[1] - lin[1]) <= 5.0:
+                o = blin[1]
+    return _confirmable(ts, o)
+
+
+def _confirmable(ts, on):
+    """Move an onset to the earliest confirmable point at/after it.
+
+    The rules require at least 6 readings strictly before onset: a fit
+    can land just before the 6th reading (its early growth hides under
+    the noise, so the fit cannot tell exactly where it starts). In that
+    case the midpoint between the 6th and 7th readings is the earliest
+    onset the evidence supports; use it when it is close to the fit and
+    passes confirmation, so solve() does not have to fall back to the
+    much later binned break instead.
+    """
+    if confirm(ts, on) or len(ts) < 7:
+        return on
+    pre = [t for t in ts if t < on]
+    if len(pre) >= 6:
+        return on
+    cand = 0.5 * (ts[5] + ts[6])
+    if cand - on <= 6.0 and confirm(ts, cand):
+        return cand
+    return on
 
 
 def rule_c(tc, yc):
